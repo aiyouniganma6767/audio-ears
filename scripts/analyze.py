@@ -48,7 +48,7 @@ import wave
 
 import numpy as np
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 SR_TARGET = 32000
 
@@ -108,6 +108,29 @@ def load_audio(path):
 
 # ---------------------------------------------------------------- 基础测量
 
+_WIN_CACHE = {}
+_FREQ_CACHE = {}
+
+
+def _hann(n):
+    """窗函数按长度缓存——长曲子里同一长度要算上千次。"""
+    w = _WIN_CACHE.get(n)
+    if w is None:
+        w = np.hanning(n)
+        _WIN_CACHE[n] = w
+    return w
+
+
+def _freqs(nfft, sr):
+    """频率轴按 (nfft, sr) 缓存。"""
+    key = (nfft, sr)
+    f = _FREQ_CACHE.get(key)
+    if f is None:
+        f = np.fft.rfftfreq(nfft, 1 / sr)
+        _FREQ_CACHE[key] = f
+    return f
+
+
 def frame_rms(x, sr, hop_s=0.01, win_s=0.025):
     hop, win = max(1, int(hop_s * sr)), max(2, int(win_s * sr))
     if len(x) < win:
@@ -122,7 +145,7 @@ def spectrum_peaks(seg, sr, max_peaks=10, floor=0.04):
     n = len(seg)
     if n < 128:
         return []
-    mag = np.abs(np.fft.rfft(seg * np.hanning(n), 1 << int(np.ceil(np.log2(n * 4)))))
+    mag = np.abs(np.fft.rfft(seg * _hann(n), 1 << int(np.ceil(np.log2(n * 2)))))
     nfft = (len(mag) - 1) * 2
     freqs = np.fft.rfftfreq(nfft, 1 / sr)
     thr = mag.max() * floor
@@ -149,7 +172,7 @@ def estimate_f0(seg, sr, lo=55.0, hi=1500.0):
     n = len(seg)
     if n < 512:
         return None
-    nfft = 1 << int(np.ceil(np.log2(n * 8)))
+    nfft = 1 << int(np.ceil(np.log2(n * 4)))
     mag = np.abs(np.fft.rfft(seg * np.hanning(n), nfft))
     fr = np.fft.rfftfreq(nfft, 1 / sr)
     band = (fr >= lo) & (fr <= hi)
@@ -296,8 +319,8 @@ def is_tonal(seg, sr, peaks):
         return False
     if len(peaks) >= 2 and harmonic_score(peaks):
         return True
-    mag = np.abs(np.fft.rfft(seg * np.hanning(len(seg))))
-    fr = np.fft.rfftfreq(len(seg), 1 / sr)
+    mag = np.abs(np.fft.rfft(seg * _hann(len(seg))))
+    fr = _freqs(len(seg), sr)
     m = np.sort(mag[(fr > 40) & (fr < 6000)])[::-1]
     tot = m.sum()
     return bool(tot > 0 and m[:6].sum() / tot > 0.35)
@@ -380,7 +403,7 @@ def novelty_bounds(mono, sr, total, win_s=2.0, min_gap=8.0):
     blocks = []
     for i0 in range(0, len(mono) - win, win):
         seg = mono[i0:i0 + win]
-        blocks.append(np.abs(np.fft.rfft(seg * np.hanning(win))))
+        blocks.append(np.abs(np.fft.rfft(seg * _hann(win))))
     if len(blocks) < 4:
         return []
     nov = []
@@ -401,14 +424,18 @@ def estimate_key(mono, sr):
     nfft = 4096
     hop = 2048
     pc = np.zeros(12)
-    win = np.hanning(nfft)
+    win = _hann(nfft)
+    fr = _freqs(nfft, sr)
+    if len(mono) < nfft:                      # 太短就补零，别让窗口对不上
+        mono = np.pad(mono, (0, nfft - len(mono)))
+    band = (fr >= 60) & (fr <= 2000)
+    # 每个频点属于哪个音级——预先算一次，帧循环里只做 bincount
+    bin_pc = np.rint(69 + 12 * np.log2(fr[band] / 440.0)).astype(np.int64) % 12
+    mag_band = np.empty(int(band.sum()))
     for i0 in range(0, max(1, len(mono) - nfft), hop):
         mag = np.abs(np.fft.rfft(mono[i0:i0 + nfft] * win))
-        fr = np.fft.rfftfreq(nfft, 1 / sr)
-        for i in range(1, nfft // 2):
-            if 60 <= fr[i] <= 2000:
-                midi = int(round(69 + 12 * np.log2(fr[i] / 440.0)))
-                pc[midi % 12] += mag[i]
+        mag_band[:] = mag[band]
+        pc += np.bincount(bin_pc, weights=mag_band, minlength=12)[:12]
     if pc.sum() <= 1e-9:  # 静音/近乎静音：没有可用的调性证据
         return 0.0, "", ""
     pc = pc / pc.sum()
@@ -698,11 +725,11 @@ def _make_spectrogram(path, mono, sr, total, env_db, hop, tl_t, tl_r, png_path):
         import matplotlib.pyplot as plt
         win_n, hop_n = 1024, 512
         frames = []
-        w = np.hanning(win_n)
+        w = _hann(win_n)
         for i0 in range(0, len(mono) - win_n, hop_n):
             frames.append(np.abs(np.fft.rfft(mono[i0:i0 + win_n] * w)))
         S = 20 * np.log10(np.array(frames).T + 1e-9)
-        fr = np.fft.rfftfreq(win_n, 1 / sr)
+        fr = _freqs(win_n, sr)
         keep = fr <= 5000
         ref = env_db.max()
         fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 7), sharex=True,
